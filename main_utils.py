@@ -76,6 +76,26 @@ def parse_option():
                         help="Weight of the DINO feature-alignment loss.")
     parser.add_argument("--dino_model", type=str, default="facebook/dino-vitb16",
                         help="HF model id of the frozen DINO ViT teacher.")
+    parser.add_argument("--dino_image_width", type=int, default=224,
+                        help="DINO teacher input width (must be divisible by the patch size).")
+    parser.add_argument("--dino_image_height", type=int, default=224,
+                        help="DINO teacher input height (must be divisible by the patch size).")
+    parser.add_argument("--dino_keep_aspect", action="store_true",
+                        help="Letterbox RGB images instead of stretching them to the DINO input size.")
+    parser.add_argument("--dino_sampling", choices=["hard", "bilinear"], default="bilinear",
+                        help="How projected points sample the DINO patch-token grid.")
+    parser.add_argument("--dino_layers", type=int, nargs="+", default=[6, 9, 12],
+                        help="One-based DINO transformer blocks used as pixel-aligned teachers.")
+    parser.add_argument("--dino_visibility", choices=["none", "zbuffer"], default="none",
+                        help="Optional sparse LiDAR pseudo-depth visibility filtering.")
+    parser.add_argument("--dino_boundary_margin", type=int, default=0,
+                        help="Ignore projected points within this many pixels of an image boundary.")
+    parser.add_argument("--dino_depth_abs_tol", type=float, default=0.3,
+                        help="Absolute depth tolerance in metres for sparse z-buffer visibility.")
+    parser.add_argument("--dino_depth_rel_tol", type=float, default=0.03,
+                        help="Relative depth tolerance for sparse z-buffer visibility.")
+    parser.add_argument("--dino_depth_radius", type=int, default=1,
+                        help="Pixel radius used to find the nearest sparse pseudo-depth sample.")
     parser.add_argument("--pretrained_3eed_ckpt", default=None,
                         help="Path to a 3EED pretrained checkpoint to warm-start the model (strict=False).")
 
@@ -86,6 +106,8 @@ def parse_option():
     parser.add_argument("--weight_decay", type=float, default=0.0005)
     parser.add_argument("--lr", default=1e-3, type=float)
     parser.add_argument("--lr_backbone", default=1e-4, type=float)
+    parser.add_argument("--lr_semantic", default=1e-4, type=float,
+                        help="Learning rate for newly added dual-branch semantic modules.")
     parser.add_argument("--text_encoder_lr", default=1e-5, type=float)
     parser.add_argument("--lr-scheduler", type=str, default="step", choices=["step", "cosine"])
     parser.add_argument("--lr_decay_epochs", type=int, default=[280, 340], nargs="+", help="when to decay lr, can be a list")
@@ -109,7 +131,7 @@ def parse_option():
     parser.add_argument("--val_freq", type=int, default=5)  # epoch-wise
 
     # others
-    parser.add_argument("--local_rank", type=int, help="local rank for DistributedDataParallel")
+    parser.add_argument("--local_rank", "--local-rank", type=int, default=int(os.environ.get("LOCAL_RANK", 0)), help="local rank for DistributedDataParallel")
     parser.add_argument("--ap_iou_thresholds", type=float, default=[0.25, 0.5], nargs="+", help="A list of AP IoU thresholds")
     parser.add_argument("--rng_seed", type=int, default=0, help="manual seed")
     parser.add_argument(
@@ -128,6 +150,16 @@ def parse_option():
 
     if args.use_dino_teacher and not args.use_dual_branch:
         parser.error("--use_dino_teacher requires --use_dual_branch")
+    if args.dino_image_width <= 0 or args.dino_image_height <= 0:
+        parser.error("DINO image width and height must be positive")
+    if args.use_dino_teacher and (
+        args.dino_image_width % 16 != 0 or args.dino_image_height % 16 != 0
+    ):
+        parser.error("DINO image width and height must be divisible by 16")
+    if args.dino_boundary_margin < 0 or args.dino_depth_radius < 0:
+        parser.error("DINO boundary margin and depth radius must be non-negative")
+    if args.dino_depth_abs_tol < 0 or args.dino_depth_rel_tol < 0:
+        parser.error("DINO depth tolerances must be non-negative")
 
     args.eval = args.eval or args.eval_train
     
@@ -379,10 +411,68 @@ class BaseTrainTester:
     def get_optimizer(args, model):
         """Initialize optimizer."""
         param_dicts = [
-            {"params": [p for n, p in model.named_parameters() if "backbone_net" not in n and "text_encoder" not in n and p.requires_grad]},
-            {"params": [p for n, p in model.named_parameters() if "backbone_net" in n and p.requires_grad], "lr": args.lr_backbone},
-            {"params": [p for n, p in model.named_parameters() if "text_encoder" in n and p.requires_grad], "lr": args.text_encoder_lr},
+            {
+                # Warm-started 3EED layers except the point backbone.
+                "params": [
+                    p for n, p in model.named_parameters()
+                    if "backbone_net" not in n
+                    and "dual_branch" not in n
+                    and "text_encoder" not in n
+                    and p.requires_grad
+                ],
+                "lr": args.lr,
+            },
+            {
+                # Warm-started 3EED point backbone: keep the old experiment LR.
+                "params": [
+                    p for n, p in model.named_parameters()
+                    if "backbone_net" in n and p.requires_grad
+                ],
+                "lr": args.lr_backbone,
+            },
+            {
+                # Newly initialized geometry branch, semantic branch, projector and concat fusion.
+                # The frozen DINO teacher is excluded by requires_grad=False.
+                "params": [
+                    p for n, p in model.named_parameters()
+                    if "dual_branch" in n and p.requires_grad
+                ],
+                "lr": args.lr_semantic,
+            },
+            {
+                "params": [
+                    p for n, p in model.named_parameters()
+                    if "text_encoder" in n and p.requires_grad
+                ],
+                "lr": args.text_encoder_lr,
+            },
         ]
+        if not getattr(args, "use_dual_branch", False):
+            # Preserve the released 3EED optimizer layout exactly in original mode.
+            param_dicts = [
+                {
+                    "params": [
+                        p for n, p in model.named_parameters()
+                        if "backbone_net" not in n
+                        and "text_encoder" not in n
+                        and p.requires_grad
+                    ],
+                },
+                {
+                    "params": [
+                        p for n, p in model.named_parameters()
+                        if "backbone_net" in n and p.requires_grad
+                    ],
+                    "lr": args.lr_backbone,
+                },
+                {
+                    "params": [
+                        p for n, p in model.named_parameters()
+                        if "text_encoder" in n and p.requires_grad
+                    ],
+                    "lr": args.text_encoder_lr,
+                },
+            ]
         optimizer = optim.AdamW(param_dicts, lr=args.lr, weight_decay=args.weight_decay)
         return optimizer
 
@@ -461,10 +551,24 @@ class BaseTrainTester:
             train_loader.sampler.set_epoch(epoch)
             tic = time.time()
             self.train_one_epoch(epoch, train_loader, model, criterion, set_criterion, optimizer, scheduler, args)
-            self.logger.info(
-                "epoch {}, total time {:.2f}, "
-                "lr_base {:.5f}, lr_pointnet {:.5f}".format(epoch, (time.time() - tic), optimizer.param_groups[0]["lr"], optimizer.param_groups[1]["lr"])
-            )
+            if getattr(args, "use_dual_branch", False):
+                self.logger.info(
+                    "epoch {}, total time {:.2f}, "
+                    "lr_3eed {:.6f}, lr_backbone {:.6f}, lr_semantic {:.6f}".format(
+                        epoch, (time.time() - tic),
+                        optimizer.param_groups[0]["lr"],
+                        optimizer.param_groups[1]["lr"],
+                        optimizer.param_groups[2]["lr"],
+                    )
+                )
+            else:
+                self.logger.info(
+                    "epoch {}, total time {:.2f}, lr_base {:.5f}, lr_pointnet {:.5f}".format(
+                        epoch, (time.time() - tic),
+                        optimizer.param_groups[0]["lr"],
+                        optimizer.param_groups[1]["lr"],
+                    )
+                )
             if epoch % args.val_freq == 0:
                 if dist.get_rank() == 0:  # save model
                     save_checkpoint(args, epoch, model, optimizer, scheduler)
@@ -490,10 +594,10 @@ class BaseTrainTester:
     def _get_inputs(batch_data):
         inputs = {"point_clouds": batch_data["point_clouds"].float(), "text": batch_data["utterances"]}
         # Forward pluggable DINO teacher inputs if present.
-        for k in ("image", "image_extrinsic", "image_intrinsic_224", "proj_valid"):
+        for k in ("image", "image_extrinsic", "image_intrinsic_dino", "proj_valid", "image_view_valid", "dataset_id"):
             if k in batch_data:
                 v = batch_data[k]
-                inputs[k] = v.float() if k != "proj_valid" else v.bool()
+                inputs[k] = v.bool() if k in ("proj_valid", "image_view_valid") else (v.long() if k == "dataset_id" else v.float())
         return inputs
 
     @staticmethod
@@ -504,7 +608,7 @@ class BaseTrainTester:
     @staticmethod
     def _accumulate_stats(stat_dict, end_points):
         for key in end_points:
-            if "loss" in key or "acc" in key or "ratio" in key:
+            if "loss" in key or "acc" in key or "ratio" in key or "count" in key:
                 if key not in stat_dict:
                     stat_dict[key] = 0
                 if isinstance(end_points[key], (float, int)):
@@ -565,7 +669,7 @@ class BaseTrainTester:
             if self.tb_writer:
                 global_step = epoch * len(train_loader) + batch_idx
                 for key in sorted(stat_dict.keys()):
-                    if "loss" in key and "proposal_" not in key and "last_" not in key and "head_" not in key:
+                    if (("loss" in key and "proposal_" not in key and "last_" not in key and "head_" not in key) or key.startswith("dino_")):
                         self.tb_writer.add_scalar(f"Train/{key}", stat_dict[key] / args.print_freq, global_step)
 
             if (batch_idx + 1) % args.print_freq == 0:
@@ -581,6 +685,15 @@ class BaseTrainTester:
                         ]
                     )
                 )
+                dino_stat_line = "".join(
+                    [
+                        f"{key} {stat_dict[key] / args.print_freq:.4f} \t"
+                        for key in sorted(stat_dict.keys())
+                        if key.startswith("dino_") and "loss" not in key
+                    ]
+                )
+                if dino_stat_line:
+                    self.logger.info(dino_stat_line)
 
                 # Reset statistics
                 for key in sorted(stat_dict.keys()):

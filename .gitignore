@@ -189,6 +189,7 @@ butd_logs
 .vscode/
 .idea/
 .claude/
+pretrained/
 
 # Local machine-specific model path file
 data/robertabase

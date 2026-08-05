@@ -11,7 +11,6 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 from transformers import RobertaTokenizerFast
-import open3d as o3d
 from tqdm import tqdm
 
 # from utils.align_3eed import convert_boxes_from_n_to_vir, convert_points_to_virtual
@@ -33,6 +32,8 @@ import ipdb
 DINO_IMAGE_SIZE = 224
 DINO_IMAGE_MEAN = (0.485, 0.456, 0.406)
 DINO_IMAGE_STD = (0.229, 0.224, 0.225)
+DINO_MAX_VIEWS = len(WAYMO_VIEWS)
+DATASET_IDS = {"quad": 0, "drone": 1, "waymo": 2, "waymo-multi": 2}
 # ==================== Constants ====================
 MAX_NUM_OBJ = 132
 
@@ -120,11 +121,17 @@ class Joint3DDataset(Dataset):
         augment_det=False,
         debug=False,
         use_dino_teacher=False,
+        dino_image_width=DINO_IMAGE_SIZE,
+        dino_image_height=DINO_IMAGE_SIZE,
+        dino_keep_aspect=False,
     ):
         """Initialize dataset (here for ReferIt3D utterances)."""
         # Basic configuration
         self.debug = debug
         self.use_dino_teacher = use_dino_teacher
+        self.dino_image_width = int(dino_image_width)
+        self.dino_image_height = int(dino_image_height)
+        self.dino_keep_aspect = bool(dino_keep_aspect)
         self.dataset_dict = dataset_dict
         self.test_dataset = test_dataset
         self.split = split
@@ -183,26 +190,55 @@ class Joint3DDataset(Dataset):
 
     # ============ DINO teacher image + camera loading ============
     def _load_dino_image(self, image_path):
-        """Load an RGB image, resize to 224x224 and normalize for DINO.
+        """Load, resize/letterbox and normalize an RGB image for DINO.
 
         Returns:
-            img_tensor: (3, 224, 224) float32.
-            orig_size: (W0, H0) original PIL size, used to rescale the
-                       intrinsic to the 224 grid.
+            img_tensor: (3, H, W) float32.
+            orig_size: (W0, H0) original PIL size.
+            transform: (sx, sy, pad_x, pad_y), mapping original pixels to
+                       the DINO input canvas.
             ok: bool, whether the image was actually loaded.
         """
+        out_w = int(getattr(self, "dino_image_width", DINO_IMAGE_SIZE))
+        out_h = int(getattr(self, "dino_image_height", DINO_IMAGE_SIZE))
+        keep_aspect = bool(getattr(self, "dino_keep_aspect", False))
+        mean_pixel = tuple(int(round(v * 255.0)) for v in DINO_IMAGE_MEAN)
         try:
             img = Image.open(image_path).convert("RGB")
             ok = True
         except Exception:
-            img = Image.new("RGB", (DINO_IMAGE_SIZE, DINO_IMAGE_SIZE))
+            img = Image.new("RGB", (out_w, out_h), color=mean_pixel)
             ok = False
         W0, H0 = img.size
-        img = img.resize((DINO_IMAGE_SIZE, DINO_IMAGE_SIZE), Image.BILINEAR)
-        arr = np.asarray(img, dtype=np.float32) / 255.0  # (224,224,3)
-        arr = (arr - np.array(DINO_IMAGE_MEAN, dtype=np.float32)) / np.array(DINO_IMAGE_STD, dtype=np.float32)
-        arr = arr.transpose(2, 0, 1)  # (3,224,224)
-        return np.ascontiguousarray(arr), (W0, H0), ok
+        if keep_aspect:
+            scale = min(
+                out_w / float(max(W0, 1)),
+                out_h / float(max(H0, 1)),
+            )
+            resized_w = max(1, min(out_w, int(round(W0 * scale))))
+            resized_h = max(1, min(out_h, int(round(H0 * scale))))
+            resized = img.resize((resized_w, resized_h), Image.BILINEAR)
+            pad_x = (out_w - resized_w) // 2
+            pad_y = (out_h - resized_h) // 2
+            canvas = Image.new("RGB", (out_w, out_h), color=mean_pixel)
+            canvas.paste(resized, (pad_x, pad_y))
+            img = canvas
+            sx = resized_w / float(max(W0, 1))
+            sy = resized_h / float(max(H0, 1))
+        else:
+            img = img.resize((out_w, out_h), Image.BILINEAR)
+            sx = out_w / float(max(W0, 1))
+            sy = out_h / float(max(H0, 1))
+            pad_x = 0
+            pad_y = 0
+
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        arr = (
+            arr - np.array(DINO_IMAGE_MEAN, dtype=np.float32)
+        ) / np.array(DINO_IMAGE_STD, dtype=np.float32)
+        arr = arr.transpose(2, 0, 1)
+        transform = (float(sx), float(sy), float(pad_x), float(pad_y))
+        return np.ascontiguousarray(arr), (W0, H0), transform, ok
 
     def _check_proj_valid(self, bbox_3d, bbox_2d_proj, extrinsic, intrinsic):
         """Verify that the 3D bbox center projects into the 2D bbox.
@@ -230,7 +266,7 @@ class Joint3DDataset(Dataset):
         except Exception:
             return False
 
-    def _build_dino_inputs(self, anno, bbox_3d):
+    def _build_dino_inputs(self, anno, bbox_3d, network_source_view=None):
         """Build image / camera / proj_valid tensors for the DINO teacher.
 
         Always returns a full set of arrays (zero/identity placeholders if the
@@ -241,8 +277,8 @@ class Joint3DDataset(Dataset):
 
         The returned ``image_extrinsic`` maps the point coordinates actually
         consumed by the network to camera coordinates. Drone's detector-only
-        z shift is therefore composed into this matrix. Waymo is explicitly
-        marked invalid until its coordinate transform is verified.
+        z shift is therefore composed into this matrix. Waymo composes its front-view rotation with the camera transform; it is
+        valid when its image and calibration files are available.
         """
         image_path = anno.get("image_path", None)
         dataset = anno.get("dataset", None)
@@ -269,7 +305,7 @@ class Joint3DDataset(Dataset):
             # Waymo stores camera->vehicle and the detector rotates every
             # camera view into a common front-view frame.
             lidar_id = int(anno["scan_id"].split("_")[-1])
-            source_view = WAYMO_VIEWS[lidar_id]
+            source_view = network_source_view or WAYMO_VIEWS[lidar_id]
             ext_wc = waymo_front_view_to_opencv_extrinsic(ext_raw, source_view)
             validation_ext = waymo_raw_to_opencv_extrinsic(ext_raw)
         else:
@@ -277,22 +313,26 @@ class Joint3DDataset(Dataset):
 
         calibration_supported = dataset in ("quad", "drone", "waymo")
 
+        out_w = int(getattr(self, "dino_image_width", DINO_IMAGE_SIZE))
+        out_h = int(getattr(self, "dino_image_height", DINO_IMAGE_SIZE))
         img_ok = False
         if calibration_supported and image_path is not None and os.path.exists(image_path):
             try:
-                img, (W0, H0), img_ok = self._load_dino_image(image_path)
+                img, _, image_transform, img_ok = self._load_dino_image(image_path)
             except Exception:
-                img, W0, H0 = np.zeros((3, DINO_IMAGE_SIZE, DINO_IMAGE_SIZE), dtype=np.float32), 1, 1
+                img = np.zeros((3, out_h, out_w), dtype=np.float32)
+                image_transform = (1.0, 1.0, 0.0, 0.0)
         else:
-            img = np.zeros((3, DINO_IMAGE_SIZE, DINO_IMAGE_SIZE), dtype=np.float32)
-            W0, H0 = 1, 1
+            img = np.zeros((3, out_h, out_w), dtype=np.float32)
+            image_transform = (1.0, 1.0, 0.0, 0.0)
 
-        # Rescale intrinsic to the 224x224 resized image.
-        sx = DINO_IMAGE_SIZE / float(max(W0, 1))
-        sy = DINO_IMAGE_SIZE / float(max(H0, 1))
-        K_224 = K_full.copy()
-        K_224[0, :] *= sx
-        K_224[1, :] *= sy
+        # Apply the exact resize + letterbox transform to the camera matrix.
+        sx, sy, pad_x, pad_y = image_transform
+        K_dino = K_full.copy()
+        K_dino[0, :] *= sx
+        K_dino[1, :] *= sy
+        K_dino[0, 2] += pad_x
+        K_dino[1, 2] += pad_y
 
         # DINO alignment is frame-level supervision over all visible seed
         # points. A clipped/off-screen target must not invalidate an otherwise
@@ -309,11 +349,84 @@ class Joint3DDataset(Dataset):
         return {
             "image": torch.from_numpy(img).float(),
             "image_extrinsic": torch.from_numpy(ext_wc).float(),
-            "image_intrinsic_224": torch.from_numpy(K_224).float(),
+            "image_intrinsic_dino": torch.from_numpy(K_dino).float(),
+            # Compatibility alias for the original 224x224 input path.
+            "image_intrinsic_224": torch.from_numpy(K_dino).float(),
             "proj_valid": torch.tensor(1 if proj_valid else 0, dtype=torch.bool),
             "bbox_proj_valid": torch.tensor(
                 1 if bbox_proj_valid else 0, dtype=torch.bool
             ),
+        }
+
+    def _build_dino_multiview_inputs(self, anno, bbox_3d):
+        """Return five teacher slots; only Waymo can enable multiple views.
+
+        Waymo network points use the current annotation view normalized to the
+        front coordinate frame. Every sibling camera extrinsic must therefore
+        use that same source-view rotation. Missing views stay masked.
+        """
+        current = self._build_dino_inputs(anno, bbox_3d)
+        out_h = int(getattr(self, "dino_image_height", DINO_IMAGE_SIZE))
+        out_w = int(getattr(self, "dino_image_width", DINO_IMAGE_SIZE))
+        images = torch.zeros((DINO_MAX_VIEWS, 3, out_h, out_w), dtype=torch.float32)
+        extrinsics = torch.eye(4, dtype=torch.float32).repeat(DINO_MAX_VIEWS, 1, 1)
+        intrinsics = torch.eye(3, dtype=torch.float32).repeat(DINO_MAX_VIEWS, 1, 1)
+        view_valid = torch.zeros(DINO_MAX_VIEWS, dtype=torch.bool)
+
+        def store(view_id, values):
+            images[view_id] = values["image"]
+            extrinsics[view_id] = values["image_extrinsic"]
+            intrinsics[view_id] = values["image_intrinsic_dino"]
+            view_valid[view_id] = values["proj_valid"]
+
+        dataset = anno.get("dataset")
+        if dataset != "waymo":
+            store(0, current)
+        else:
+            frame_key = anno["scan_id"].split("/")[-1]
+            frame_base, current_camera_id = frame_key.rsplit("_", 1)
+            current_camera_id = int(current_camera_id)
+            current_source_view = WAYMO_VIEWS[current_camera_id]
+            current_frame_dir = os.path.dirname(anno["meta_path"])
+            sequence_dir = os.path.dirname(current_frame_dir)
+
+            for camera_id in range(DINO_MAX_VIEWS):
+                if camera_id == current_camera_id:
+                    values = current
+                else:
+                    sibling_dir = os.path.join(sequence_dir, f"{frame_base}_{camera_id}")
+                    sibling_meta_path = os.path.join(sibling_dir, "meta_info.json")
+                    sibling_image_path = os.path.join(sibling_dir, "image.jpg")
+                    if not (os.path.exists(sibling_meta_path) and os.path.exists(sibling_image_path)):
+                        continue
+                    try:
+                        with open(sibling_meta_path) as fid:
+                            sibling_meta = json.load(fid)
+                        sibling_anno = {
+                            "dataset": "waymo",
+                            "scan_id": f"{frame_base}_{camera_id}",
+                            "image_path": sibling_image_path,
+                            "image_extrinsic": sibling_meta["image_extrinsic"],
+                            "image_intrinsic": sibling_meta["image_intrinsic"],
+                            "bbox_2d_proj": [0, 0, 0, 0],
+                        }
+                        values = self._build_dino_inputs(
+                            sibling_anno,
+                            bbox_3d,
+                            network_source_view=current_source_view,
+                        )
+                    except (KeyError, OSError, ValueError, json.JSONDecodeError):
+                        continue
+                store(camera_id, values)
+
+        return {
+            "image": images,
+            "image_extrinsic": extrinsics,
+            "image_intrinsic_dino": intrinsics,
+            "image_intrinsic_224": intrinsics,
+            "image_view_valid": view_valid,
+            "proj_valid": view_valid.any(),
+            "bbox_proj_valid": current["bbox_proj_valid"],
         }
 
     def _log_error(self, message, class_names=None, dataset=None):
@@ -867,8 +980,8 @@ class Joint3DDataset(Dataset):
         # DINO teacher inputs (image + camera + per-sample proj_valid).
         # Pluggable: proj_valid gates the DINO alignment per dataset/sample.
         # Image/camera tensors are created only when the teacher is enabled.
-        # Waymo still receives placeholders with proj_valid=False.
-        dino_inputs = self._build_dino_inputs(anno, anno["gt_bbox"]) if self.use_dino_teacher else {}
+        # Waymo uses its verified front-view-to-camera projection transform.
+        dino_inputs = self._build_dino_inputs(anno, anno["gt_bbox"]) if self.use_dino_teacher and self.split == "train" else {}
 
         # Return
         _labels = np.zeros(MAX_NUM_OBJ)  # 132
@@ -880,6 +993,8 @@ class Joint3DDataset(Dataset):
             "size_gts": gt_bboxes[:, 3:6].astype(np.float32),  # NOTE w h d
             "gt_bboxes": gt_bboxes.astype(np.float32), # NOTE shape: (N, 9)
             "meta_path": anno["meta_path"],
+            "dataset_name": anno["dataset"],
+            "dataset_id": torch.tensor(DATASET_IDS[anno["dataset"]], dtype=torch.long),
             "point_clouds": point_cloud.astype(np.float32),
             "utterances": (" ".join(anno["utterance"].replace(",", " ,").split()) + " . not mentioned"),
             "positive_map": positive_map.astype(np.float32),
@@ -908,7 +1023,7 @@ class Joint3DDataset(Dataset):
         # invalid -> alignment auto-skipped, geometry/fusion still run).
         dino_inputs = (
             self._build_dino_inputs(anno, gt_bboxes[0].tolist() if len(gt_bboxes) else [0] * 9)
-            if self.use_dino_teacher else {}
+            if self.use_dino_teacher and self.split == "train" else {}
         )
         ret_dict = {
             "box_label_mask": box_label_mask.astype(np.float32),
@@ -919,6 +1034,8 @@ class Joint3DDataset(Dataset):
             "class_ids": ",".join(map(str, anno["boxes_info"]["class_id"])),  # e.g., "1,3,5"
             "utterance": anno["utterance"],
             "meta_path": anno["image_path"],
+            "dataset_name": anno["dataset"],
+            "dataset_id": torch.tensor(DATASET_IDS[anno["dataset"]], dtype=torch.long),
             "point_clouds": point_cloud.astype(np.float32),
             "utterances": (" ".join(anno["utterance"].replace(",", " ,").split()) + " . not mentioned"),
             "positive_map": positive_map.astype(np.float32),

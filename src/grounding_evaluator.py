@@ -20,12 +20,13 @@ class GroundingEvaluator:
         prefixes (list): names of layers to evaluate
     """
 
-    def __init__(self, only_root=False, thresholds=[0.25, 0.5], topks=[1, 5, 10], prefixes=[]):
+    def __init__(self, only_root=False, thresholds=[0.25, 0.5], topks=[1, 5, 10], prefixes=[], dataset_names=()):
         """Initialize accumulators."""
         self.only_root = only_root
         self.thresholds = thresholds
         self.topks = topks
         self.prefixes = prefixes
+        self.dataset_names = tuple(dataset_names)
 
         self.reset()
 
@@ -49,6 +50,12 @@ class GroundingEvaluator:
         # Additional total_acc statistics
         self.dets.update({("total_acc", t, "bbf"): 0 for t in self.thresholds})
         self.gts.update({("total_acc", t, "bbf"): 1e-14 for t in self.thresholds})  # Prevent division by zero
+        for dataset in self.dataset_names:
+            self.dets[("dataset_iou", dataset)] = 0
+            self.gts[("dataset_iou", dataset)] = 1e-14
+            for t in self.thresholds:
+                self.dets[("dataset_acc", dataset, t)] = 0
+                self.gts[("dataset_acc", dataset, t)] = 1e-14
 
         self.prediction_records = []
 
@@ -71,7 +78,18 @@ class GroundingEvaluator:
             acc = self.dets[("total_acc", t, "bbf")] / self.gts[("total_acc", t, "bbf")]
             return_str += f"Acc@{t} = {acc:.4f}  "
 
-        return_str += "\n\n"
+        return_str += "\n"
+        for dataset in self.dataset_names:
+            miou = self.dets[("dataset_iou", dataset)] / self.gts[("dataset_iou", dataset)]
+            acc_values = [
+                self.dets[("dataset_acc", dataset, t)] / self.gts[("dataset_acc", dataset, t)]
+                for t in self.thresholds
+            ]
+            return_str += (
+                f"{dataset}: Acc@0.25={acc_values[0]:.4f}  "
+                f"Acc@0.5={acc_values[1]:.4f}  mIoU={miou:.4f}\n"
+            )
+        return_str += "\n"
 
         return return_str
 
@@ -265,7 +283,12 @@ class GroundingEvaluator:
 
             # 4.5 Record predictions (for later analysis)
             meta_path = batch_data["meta_path"][bid]
-            dataset = meta_path.split("/")[-4]
+            dataset_names = batch_data.get("dataset_name")
+            dataset = (
+                dataset_names[bid]
+                if dataset_names is not None
+                else meta_path.split("/")[-4]
+            )
             sequence = meta_path.split("/")[-3]
             frame = meta_path.split("/")[-2]
 
@@ -281,6 +304,9 @@ class GroundingEvaluator:
             # Accumulate mean IoU (for mIoU)
             self.dets["iou"] += ious[:, 0].cpu().numpy().sum()
             self.dets["num_iou"] += num_obj
+            if prefix == "last_" and dataset in self.dataset_names:
+                self.dets[("dataset_iou", dataset)] += ious[:, 0].cpu().numpy().sum()
+                self.gts[("dataset_iou", dataset)] += num_obj
 
             # ============ 5. Compute accuracy metrics ============
             # Iterate different IoU thresholds (0.25, 0.5)
@@ -308,6 +334,9 @@ class GroundingEvaluator:
                     if prefix == "last_" and k == 1:
                         self.dets[("total_acc", t, "bbf")] += all_found
                         self.gts[("total_acc", t, "bbf")] += 1
+                        if dataset in self.dataset_names:
+                            self.dets[("dataset_acc", dataset, t)] += all_found
+                            self.gts[("dataset_acc", dataset, t)] += 1
 
     def _parse_gt(self, end_points):
         positive_map = torch.clone(end_points["positive_map"])  # (B, K, 256)

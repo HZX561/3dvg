@@ -130,6 +130,12 @@ We support both CUDA 11 and CUDA 12 environments. Choose the one that matches yo
 | Python      | 3.10 / 3.11     |
 
 </details>
+The fully pinned environment used for Experiment F is recorded in `requirements.txt`:
+
+```bash
+pip install -r requirements.txt
+```
+
 
 ### Custom CUDA Operators
 
@@ -146,6 +152,25 @@ python setup.py develop
 ### Language Encoder
 
 Download the [RoBERTa-base checkpoint](https://huggingface.co/FacebookAI/roberta-base/) from HuggingFace and move it to `data/roberta_base`.
+
+### Frozen DINOv3 Teacher and 3EED Warm Start
+
+Experiment F uses a frozen DINOv3 ViT-B/16 teacher. Place the local model files as follows:
+
+```
+pretrained/dinov3-vitb16-pretrain-lvd1689m/
+├── config.json
+├── model.safetensors
+└── preprocessor_config.json
+```
+
+The released 3EED checkpoint used to warm-start Experiment F is expected at:
+
+```
+checkpoint/final_6384/ckpt_6384.pth
+```
+
+Model weights and datasets are intentionally not tracked by this repository.
 
 ## 💾 Dataset
 
@@ -204,26 +229,44 @@ bash scripts/train_drone.sh   # Drone only
 bash scripts/train_quad.sh    # Quadruped only
 ```
 
-Train the Geometry/Semantic dual branch with the frozen DINO teacher on the
-currently verified Quad and Drone projections:
+#### Experiment F: DINOv3 Block-12 Bilinear Supervision
+
+The current DINOv3 experiment keeps the original 3EED `Point_Backbone_V2`,
+adds the old Geometry/Semantic dual branch with concat feature fusion, and uses
+a frozen DINOv3 ViT-B/16 teacher during training only.
+
+Key configuration:
+
+- all three datasets: Quad, Drone, and Waymo;
+- single-view RGB supervision;
+- DINOv3 transformer block 12;
+- bilinear patch-token sampling (the only change from the old hard-patch Experiment F setup);
+- DINO alignment loss weight `1.0`;
+- semantic branch learning rate `1e-4`;
+- original 3EED checkpoint warm start.
+
+Run it with:
 
 ```bash
-bash scripts/train_3eed_dino.sh
-
-# Waymo-only DINO alignment using the converted camera calibration
-bash scripts/train_waymo_dino.sh
+PYTHON=/path/to/python \
+DINOV3_MODEL=/path/to/dinov3-vitb16-pretrain-lvd1689m \
+CUDA_VISIBLE_DEVICES=0 \
+bash scripts/train_3eed_dinov3.sh
 ```
 
-The feature switches are intentionally independent:
+The script warm-starts from `checkpoint/final_6384/ckpt_6384.pth`. DINO is
+frozen, is excluded from saved checkpoints, and is not required during
+inference.
+
+Feature switches remain independent:
 
 - no switch: original 3EED visual path;
 - `--use_dual_branch`: geometry/semantic enhancement without image teacher;
 - `--use_dual_branch --use_dino_teacher`: enhancement plus DINO alignment.
 
 Waymo uses a camera-to-vehicle calibration and a separate camera-axis
-conversion. Its projection path is supported in the dataset code, while the
-default DINO training script remains focused on Quad/Drone for controlled
-experiments.
+conversion. The Experiment F loader composes that calibration with the
+front-view transform consumed by 3EED.
 
 
 **Output:**
@@ -253,6 +296,17 @@ bash scripts/val_quad.sh     # Quadruped
 
 **Output:**
 - Results saved to: `<checkpoint_dir>/evaluation/Val_<dataset>/<timestamp>/`
+
+#### Raw Oracle Analysis
+
+Compute score-ranked Oracle@K for an Experiment F checkpoint with:
+
+```bash
+python statistics/raw_oracle.py \
+    --checkpoint /path/to/experiment_f_checkpoint.pth \
+    --architecture exp_f
+```
+
 
 ### Visualization
 

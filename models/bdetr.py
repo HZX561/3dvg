@@ -57,6 +57,15 @@ class BeaUTyDETR(nn.Module):
         use_dual_branch=False,
         use_dino_teacher=False,
         dino_model="facebook/dino-vitb16",
+        dino_layers=(6, 9, 12),
+        dino_image_width=224,
+        dino_image_height=224,
+        dino_sampling="bilinear",
+        dino_visibility="none",
+        dino_boundary_margin=0,
+        dino_depth_abs_tol=0.3,
+        dino_depth_rel_tol=0.03,
+        dino_depth_radius=1,
     ):
         """Initialize layers."""
         super().__init__()
@@ -79,12 +88,9 @@ class BeaUTyDETR(nn.Module):
         # cfg = get_cfg()
         self.backbone_net = Point_Backbone_V2(model_cfg=get_cfg().BACKBONE_3D, num_class=num_class, input_channels=3)
 
-        # Geometry / Semantic dual-branch with a (pluggable, frozen) DINO
-        # image teacher.  Inserted between the Point Transformer backbone and
-        # the Bi-Encoder.  The fused output keeps ``d_model`` channels so the
-        # downstream modules are unchanged.  When ``use_dino_teacher`` is
-        # False (or a sample's projection is invalid) the DINO path is simply
-        # skipped and the module reduces to a geometry+semantic fusion.
+        # Experiment F restores the old xyz-aware GeometryBranch and concat
+        # FeatureFusion after the pretrained 3EED point backbone. DINO only
+        # supervises the semantic branch during training.
         self.dual_branch = None
         if self.use_dual_branch:
             self.dual_branch = GeometrySemanticDualBranch(
@@ -92,6 +98,15 @@ class BeaUTyDETR(nn.Module):
                 dino_dim=768,
                 dino_model=dino_model,
                 use_dino=use_dino_teacher,
+                dino_layers=dino_layers,
+                dino_image_width=dino_image_width,
+                dino_image_height=dino_image_height,
+                dino_sampling=dino_sampling,
+                dino_visibility=dino_visibility,
+                dino_boundary_margin=dino_boundary_margin,
+                dino_depth_abs_tol=dino_depth_abs_tol,
+                dino_depth_rel_tol=dino_depth_rel_tol,
+                dino_depth_radius=dino_depth_radius,
             )
 
         # Text Encoder
@@ -156,27 +171,31 @@ class BeaUTyDETR(nn.Module):
         end_points["seed_features"] = end_points["fp2_features"]
 
         # ---- Geometry / Semantic dual-branch with frozen DINO teacher ----
-        # Pluggable: only the geometry+semantic fusion always runs.  The DINO
-        # alignment path is activated per-batch when valid image+camera data
-        # is provided and at least one sample has a verified projection.
+        # GeometryBranch and concat Fusion always run. The frozen DINO alignment
+        # path is activated only during training with valid image-camera data.
         if self.dual_branch is not None:
             seed_feat = end_points["fp2_features"]         # (B, d_model, N)
             seed_xyz = end_points["fp2_xyz"]               # (B, N, 3)
-            fused_feat, dino_loss, dino_count = self.dual_branch(
+            enhanced_feat, dino_loss, dino_count, dino_stats = self.dual_branch(
                 seed_feat,
                 seed_xyz,
+                dense_xyz=inputs["point_clouds"][..., :3],
                 image=inputs.get("image"),
                 extrinsic=inputs.get("image_extrinsic"),
-                intrinsic=inputs.get("image_intrinsic_224"),
+                intrinsic=inputs.get(
+                    "image_intrinsic_dino", inputs.get("image_intrinsic_224")
+                ),
                 proj_valid=inputs.get("proj_valid"),
+                image_view_valid=inputs.get("image_view_valid"),
+                dataset_id=inputs.get("dataset_id"),
                 training=self.training,
             )
-            # Geometry/semantic fusion preserves d_model, so all original
-            # downstream modules receive the same shape and remain untouched.
-            end_points["fp2_features"] = fused_feat
-            end_points["seed_features"] = fused_feat
+            # Old concat Fusion output replaces the original seed feature.
+            end_points["fp2_features"] = enhanced_feat
+            end_points["seed_features"] = enhanced_feat
             end_points["dino_align_loss"] = dino_loss
             end_points["dino_align_count"] = dino_count
+            end_points.update(dino_stats)
         # Text encoder
         tokenized = self.tokenizer.batch_encode_plus(inputs["text"], padding="longest", return_tensors="pt").to(inputs["point_clouds"].device)
         encoded_text = self.text_encoder(**tokenized)

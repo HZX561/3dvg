@@ -58,6 +58,9 @@ class TrainTester(BaseTrainTester):
                 augment_det=args.augment_det,
                 debug=args.debug,
                 use_dino_teacher=args.use_dino_teacher,
+                dino_image_width=args.dino_image_width,
+                dino_image_height=args.dino_image_height,
+                dino_keep_aspect=args.dino_keep_aspect,
             )
         
         test_dataset = Joint3DDataset(
@@ -76,6 +79,9 @@ class TrainTester(BaseTrainTester):
             butd_cls=args.butd_cls,
             debug=args.debug,
             use_dino_teacher=args.use_dino_teacher,
+            dino_image_width=args.dino_image_width,
+            dino_image_height=args.dino_image_height,
+            dino_keep_aspect=args.dino_keep_aspect,
         )
         return train_dataset, test_dataset
 
@@ -105,6 +111,15 @@ class TrainTester(BaseTrainTester):
             use_dual_branch=args.use_dual_branch,
             use_dino_teacher=args.use_dino_teacher,
             dino_model=args.dino_model,
+            dino_layers=args.dino_layers,
+            dino_image_width=args.dino_image_width,
+            dino_image_height=args.dino_image_height,
+            dino_sampling=args.dino_sampling,
+            dino_visibility=args.dino_visibility,
+            dino_boundary_margin=args.dino_boundary_margin,
+            dino_depth_abs_tol=args.dino_depth_abs_tol,
+            dino_depth_rel_tol=args.dino_depth_rel_tol,
+            dino_depth_radius=args.dino_depth_radius,
         )
         return model
 
@@ -120,10 +135,16 @@ class TrainTester(BaseTrainTester):
             inputs["image"] = batch_data["image"].float()
         if "image_extrinsic" in batch_data:
             inputs["image_extrinsic"] = batch_data["image_extrinsic"].float()
-        if "image_intrinsic_224" in batch_data:
-            inputs["image_intrinsic_224"] = batch_data["image_intrinsic_224"].float()
+        if "image_intrinsic_dino" in batch_data:
+            inputs["image_intrinsic_dino"] = batch_data["image_intrinsic_dino"].float()
+        elif "image_intrinsic_224" in batch_data:
+            inputs["image_intrinsic_dino"] = batch_data["image_intrinsic_224"].float()
         if "proj_valid" in batch_data:
             inputs["proj_valid"] = batch_data["proj_valid"].bool()
+        if "image_view_valid" in batch_data:
+            inputs["image_view_valid"] = batch_data["image_view_valid"].bool()
+        if "dataset_id" in batch_data:
+            inputs["dataset_id"] = batch_data["dataset_id"].long()
         return inputs
 
     @torch.no_grad()
@@ -155,7 +176,7 @@ class TrainTester(BaseTrainTester):
 
         thres = [0.25, 0.5]  # [0.25, 0.5, 0.7, 0.9]
 
-        evaluator = GroundingEvaluator(only_root=False, thresholds=thres, topks=[1, 5, 10], prefixes=prefixes)
+        evaluator = GroundingEvaluator(only_root=False, thresholds=thres, topks=[1, 5, 10], prefixes=prefixes, dataset_names=args.test_dataset)
 
         # Main eval branch
         for batch_idx, batch_data in tqdm(enumerate(test_loader), total=len(test_loader), desc=f"Eval epoch {epoch}"):
@@ -187,6 +208,24 @@ class TrainTester(BaseTrainTester):
         
         miou = evaluator.dets["iou"] / evaluator.dets["num_iou"]
         self.logger.info("mIoU: {:.4f}".format(miou))
+        for dataset in args.test_dataset:
+            dataset_miou = (
+                evaluator.dets[("dataset_iou", dataset)]
+                / evaluator.gts[("dataset_iou", dataset)]
+            )
+            dataset_acc = [
+                evaluator.dets[("dataset_acc", dataset, t)]
+                / evaluator.gts[("dataset_acc", dataset, t)]
+                for t in thres
+            ]
+            self.logger.info(
+                f"Eval/{dataset}: Acc@0.25={dataset_acc[0]:.4f} "
+                f"Acc@0.5={dataset_acc[1]:.4f} mIoU={dataset_miou:.4f}"
+            )
+            if self.tb_writer is not None:
+                self.tb_writer.add_scalar(f"Eval/{dataset}_acc@0.25", dataset_acc[0], epoch)
+                self.tb_writer.add_scalar(f"Eval/{dataset}_acc@0.5", dataset_acc[1], epoch)
+                self.tb_writer.add_scalar(f"Eval/{dataset}_miou", dataset_miou, epoch)
         
         preds = evaluator.prediction_records 
         for i, pred in enumerate(preds):
